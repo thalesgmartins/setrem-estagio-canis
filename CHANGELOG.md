@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.2](https://github.com/thalesgmartins/setrem-estagio-canis/compare/v0.4.1...v0.4.2) (2026-11-28)
+
+
+### Bug Fixes
+
+* **security:** harden cookies, avatar uploads, backup atomicity, and cropper Esc ([ced60ca](https://github.com/thalesgmartins/setrem-estagio-canis/commit/ced60ca054aae3fb6c753f82f2ea9b02db753b1a))
+
 ## [0.4.1](https://github.com/thalesgmartins/setrem-estagio-canis/compare/v0.4.0...v0.4.1) (2026-11-28)
 
 
