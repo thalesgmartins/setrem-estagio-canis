@@ -1,4 +1,4 @@
-"""Alembic migration environment configured for Canis SQLAlchemy models."""
+"""Alembic migration environment configured for Laika SQLAlchemy models."""
 
 from logging.config import fileConfig
 
@@ -9,7 +9,9 @@ from setrem_estagio_canis.core.config import DATABASE_URL
 from setrem_estagio_canis.database.models import Base
 
 config = context.config
-config.set_main_option("sqlalchemy.url", DATABASE_URL)
+configured_url = config.get_main_option("sqlalchemy.url")
+if not configured_url or configured_url == "sqlite:///./laika.db":
+    config.set_main_option("sqlalchemy.url", DATABASE_URL)
 
 if config.config_file_name is not None:
     fileConfig(config.config_file_name, disable_existing_loggers=False)

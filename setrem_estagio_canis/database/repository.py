@@ -1,13 +1,28 @@
-"""Database repositories and idempotent initial seed for the Canis system."""
+"""Database repositories and SQL-aggregated queries for the Laika system."""
 
 import unicodedata
 from dataclasses import dataclass
+from datetime import date, datetime
 
-from sqlalchemy import select
+from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session, selectinload
 
+from setrem_estagio_canis.api.schemas import (
+    AdoptionForm,
+    AdoptionUpdateForm,
+    AnimalForm,
+    ClinicalEventForm,
+    FosterHomeForm,
+    StockItemForm,
+)
 from setrem_estagio_canis.core.config import ADMIN_EMAILS
-from setrem_estagio_canis.core.security import hash_password
+from setrem_estagio_canis.core.enums import (
+    AnimalStatus,
+    StockStatus,
+    TransactionStatus,
+    TransactionType,
+    UserRole,
+)
 from setrem_estagio_canis.database.models import (
     AdoptionTerm,
     Animal,
@@ -17,11 +32,32 @@ from setrem_estagio_canis.database.models import (
     StockItem,
     TemporaryHome,
     Usuario,
-    VaccineRecord,
 )
 
+_ADOPTABLE_STATUSES = {AnimalStatus.DISPONIVEL.value, "Disponivel para Adocao"}
+_FOSTER_STATUSES = {AnimalStatus.LAR_TEMPORARIO.value, "Lar Temporario"}
+_CRITICAL_STOCK_STATUSES = {StockStatus.CRITICO.value, "Estoque Critico"}
+_EXPENSE_TYPES = {TransactionType.SAIDA.value, "Saida"}
 
-@dataclass
+
+def _fold(text: str) -> str:
+    """Normalize accents and case for accent-insensitive comparisons."""
+    normalized = unicodedata.normalize("NFKD", text.strip().lower())
+    return "".join(ch for ch in normalized if not unicodedata.combining(ch))
+
+
+def parse_br_date(raw: str | None) -> date:
+    """Parse DD/MM/YYYY or YYYY-MM-DD text into a date (defaults to today)."""
+    text = (raw or "").strip()
+    for fmt in ("%d/%m/%Y", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(text, fmt).date()
+        except ValueError:
+            continue
+    return date.today()
+
+
+@dataclass(frozen=True)
 class FinancialSummary:
     """Aggregated financial balance for the NGO."""
 
@@ -79,7 +115,11 @@ def get_user_by_email(db: Session, email: str) -> Usuario | None:
 def list_users(db: Session) -> list[Usuario]:
     """List all registered users ordered with pending accounts first."""
     users = list(db.scalars(select(Usuario).order_by(Usuario.id.asc())).all())
-    order = {"pendente": 0, "admin": 1, "voluntario": 2}
+    order = {
+        UserRole.PENDENTE.value: 0,
+        UserRole.ADMIN.value: 1,
+        UserRole.VOLUNTARIO.value: 2,
+    }
     return sorted(users, key=lambda u: (order.get(u.role, 3), not u.ativo, u.nome))
 
 
@@ -90,12 +130,7 @@ def create_or_update_google_user(
     nome: str,
     avatar_url: str | None = None,
 ) -> Usuario:
-    """Resolve a Google OAuth login against existing or pre-registered accounts.
-
-    Emails listed in ADMIN_EMAILS automatically receive the 'admin' role.
-    Pre-registered emails keep their assigned role and get linked to Google.
-    Unknown emails are created with role='pendente' awaiting admin approval.
-    """
+    """Resolve a Google OAuth login against existing or pre-registered accounts."""
     normalized_email = email.strip().lower()
     user = db.scalar(select(Usuario).where(Usuario.google_sub == google_sub))
     if user is None:
@@ -108,13 +143,17 @@ def create_or_update_google_user(
         if avatar_url:
             user.avatar_url = avatar_url
         if normalized_email in ADMIN_EMAILS:
-            user.role = "admin"
+            user.role = UserRole.ADMIN.value
             user.ativo = True
         db.commit()
         db.refresh(user)
         return user
 
-    initial_role = "admin" if normalized_email in ADMIN_EMAILS else "pendente"
+    initial_role = (
+        UserRole.ADMIN.value
+        if normalized_email in ADMIN_EMAILS
+        else UserRole.PENDENTE.value
+    )
     user = Usuario(
         nome=nome or normalized_email.split("@")[0],
         email=normalized_email,
@@ -133,11 +172,12 @@ def preregister_user(
     db: Session,
     nome: str,
     email: str,
-    role: str = "voluntario",
+    role: str = UserRole.VOLUNTARIO.value,
 ) -> Usuario:
     """Pre-register or update an authorized volunteer/admin email."""
     normalized_email = email.strip().lower()
-    valid_role = role if role in {"admin", "voluntario", "pendente"} else "voluntario"
+    valid_roles = {r.value for r in UserRole}
+    valid_role = role if role in valid_roles else UserRole.VOLUNTARIO.value
     existing = get_user_by_email(db, normalized_email)
     if existing is not None:
         existing.nome = nome.strip() or existing.nome
@@ -161,13 +201,13 @@ def preregister_user(
 
 def update_user_role(db: Session, user_id: int, role: str) -> Usuario | None:
     """Update a user's access role ('admin', 'voluntario', or 'pendente')."""
-    if role not in {"admin", "voluntario", "pendente"}:
+    if role not in {r.value for r in UserRole}:
         return None
     user = get_user_by_id(db, user_id)
     if user is None:
         return None
     user.role = role
-    if role in {"admin", "voluntario"}:
+    if role in {UserRole.ADMIN.value, UserRole.VOLUNTARIO.value}:
         user.ativo = True
     db.commit()
     db.refresh(user)
@@ -202,51 +242,185 @@ def update_user_profile(
 
 
 # ---------------------------------------------------------------------------
-# Animals & Clinical Records
+# Dashboard SQL Aggregations (O(1) Memory)
 # ---------------------------------------------------------------------------
 
 
-def _fold(text: str) -> str:
-    """Normalize accents and case for accent-insensitive filtering."""
-    normalized = unicodedata.normalize("NFKD", text.strip().lower())
-    return "".join(ch for ch in normalized if not unicodedata.combining(ch))
+def get_dashboard_metrics_sql(db: Session) -> dict[str, int]:
+    """Compute dashboard animal, foster, and critical stock counts directly in SQL."""
+    animal_row = db.execute(
+        select(
+            func.count(Animal.id),
+            func.sum(case((func.lower(Animal.species) == "canina", 1), else_=0)),
+            func.sum(case((func.lower(Animal.species) == "felina", 1), else_=0)),
+            func.sum(
+                case(
+                    (
+                        (Animal.status.in_(_FOSTER_STATUSES))
+                        | (Animal.temporary_home_id.is_not(None)),
+                        1,
+                    ),
+                    else_=0,
+                )
+            ),
+            func.sum(case((Animal.status.in_(_ADOPTABLE_STATUSES), 1), else_=0)),
+            func.sum(case((Animal.status == AnimalStatus.ADOTADO.value, 1), else_=0)),
+        )
+    ).one()
+
+    critical_stock = (
+        db.scalar(
+            select(func.count(StockItem.id)).where(
+                StockItem.status.in_(_CRITICAL_STOCK_STATUSES)
+            )
+        )
+        or 0
+    )
+    foster_homes_count = db.scalar(select(func.count(TemporaryHome.id))) or 0
+
+    in_foster = int(animal_row[3] or 0)
+    return {
+        "total_animals": int(animal_row[0] or 0),
+        "dogs_count": int(animal_row[1] or 0),
+        "cats_count": int(animal_row[2] or 0),
+        "in_foster_count": in_foster,
+        "active_foster_homes": in_foster,
+        "available_count": int(animal_row[4] or 0),
+        "adoptions_count": int(animal_row[5] or 0),
+        "critical_stock_count": int(critical_stock),
+        "stock_alerts_count": int(critical_stock),
+        "foster_homes_count": int(foster_homes_count),
+    }
+
+
+def get_financial_summary_sql(db: Session) -> FinancialSummary:
+    """Compute financial totals directly in SQL without loading full ledger."""
+    row = db.execute(
+        select(
+            func.coalesce(
+                func.sum(
+                    case(
+                        (
+                            (FinancialTransaction.tx_type == TransactionType.ENTRADA)
+                            & (FinancialTransaction.status == TransactionStatus.PAGO),
+                            FinancialTransaction.amount_cents,
+                        ),
+                        else_=0,
+                    )
+                ),
+                0,
+            ),
+            func.coalesce(
+                func.sum(
+                    case(
+                        (
+                            (FinancialTransaction.tx_type.in_(_EXPENSE_TYPES))
+                            & (FinancialTransaction.status == TransactionStatus.PAGO),
+                            FinancialTransaction.amount_cents,
+                        ),
+                        else_=0,
+                    )
+                ),
+                0,
+            ),
+            func.coalesce(
+                func.sum(
+                    case(
+                        (
+                            (FinancialTransaction.tx_type.in_(_EXPENSE_TYPES))
+                            & (
+                                FinancialTransaction.status
+                                == TransactionStatus.PENDENTE
+                            ),
+                            FinancialTransaction.amount_cents,
+                        ),
+                        else_=0,
+                    )
+                ),
+                0,
+            ),
+        )
+    ).one()
+    income = int(row[0] or 0)
+    expense = int(row[1] or 0)
+    pending = int(row[2] or 0)
+    return FinancialSummary(
+        total_income_cents=income,
+        total_expense_cents=expense,
+        pending_expense_cents=pending,
+        balance_cents=income - expense,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Animals & Photos
+# ---------------------------------------------------------------------------
+
+
+def _resolve_foster_link(
+    db: Session,
+    temporary_home_id: int | None,
+    location: str,
+) -> tuple[int | None, str]:
+    """Resolve optional foster home FK and normalized display location text."""
+    if temporary_home_id is not None:
+        home = db.get(TemporaryHome, temporary_home_id)
+        if home is not None:
+            return home.id, home.display_label
+
+    cleaned_loc = location.strip()
+    if cleaned_loc:
+        for home in db.scalars(select(TemporaryHome)).all():
+            if cleaned_loc.lower() == home.display_label.lower() or (
+                home.volunteer_name.lower() in cleaned_loc.lower()
+            ):
+                return home.id, home.display_label
+    return None, cleaned_loc or "Não informada"
+
+
+def list_recent_animals(db: Session, limit: int = 5) -> list[Animal]:
+    """Return the most recently added animals with photos and foster home."""
+    stmt = (
+        select(Animal)
+        .options(selectinload(Animal.photos), selectinload(Animal.temporary_home))
+        .order_by(Animal.id.desc())
+        .limit(limit)
+    )
+    return list(db.scalars(stmt).all())
 
 
 def list_animals(
     db: Session,
     query: str = "",
     status_filter: str = "",
+    limit: int | None = None,
 ) -> list[Animal]:
-    """List animals with photos, vaccines, and clinical events eagerly loaded."""
+    """List animals with photos and foster home eagerly loaded."""
     stmt = (
         select(Animal)
-        .options(
-            selectinload(Animal.photos),
-            selectinload(Animal.vaccines),
-            selectinload(Animal.clinical_events),
-        )
+        .options(selectinload(Animal.photos), selectinload(Animal.temporary_home))
         .order_by(Animal.id.asc())
     )
     animals = list(db.scalars(stmt).all())
     q = _fold(query)
     st = _fold(status_filter)
 
-    if not q and not st:
-        return animals
+    if q or st:
+        animals = [
+            a
+            for a in animals
+            if (
+                not q
+                or q in _fold(a.name)
+                or q in _fold(a.breed)
+                or q in _fold(a.species)
+                or q in _fold(a.display_location)
+                or q in _fold(a.microchip)
+            )
+            and (not st or _fold(a.status) == st)
+        ]
 
-    return [
-        a
-        for a in animals
-        if (
-            not q
-            or q in _fold(a.name)
-            or q in _fold(a.breed)
-            or q in _fold(a.species)
-            or q in _fold(a.location)
-            or q in _fold(a.microchip)
-        )
-        and (not st or _fold(a.status) == st)
-    ]
+    return animals[:limit] if limit is not None else animals
 
 
 def list_adoptable_animals(
@@ -255,12 +429,15 @@ def list_adoptable_animals(
     size: str = "",
 ) -> list[Animal]:
     """List animals publicly available for adoption."""
-    animals = [
-        a for a in list_animals(db) if _fold(a.status) == "disponivel para adocao"
-    ]
+    stmt = (
+        select(Animal)
+        .where(Animal.status.in_(_ADOPTABLE_STATUSES))
+        .options(selectinload(Animal.photos))
+        .order_by(Animal.id.asc())
+    )
+    animals = list(db.scalars(stmt).all())
     sp = _fold(species)
     sz = _fold(size)
-
     return [
         a
         for a in animals
@@ -270,17 +447,98 @@ def list_adoptable_animals(
 
 
 def get_animal_by_id(db: Session, animal_id: int) -> Animal | None:
-    """Retrieve a single animal with related photos, vaccines, and clinical events."""
+    """Retrieve a single animal with photos, foster home, and clinical events."""
     stmt = (
         select(Animal)
         .where(Animal.id == animal_id)
         .options(
             selectinload(Animal.photos),
-            selectinload(Animal.vaccines),
+            selectinload(Animal.temporary_home),
             selectinload(Animal.clinical_events),
         )
     )
     return db.scalar(stmt)
+
+
+def create_animal(db: Session, form: AnimalForm) -> Animal:
+    """Persist a newly rescued animal from a validated AnimalForm."""
+    home_id, resolved_location = _resolve_foster_link(
+        db, form.temporary_home_id, form.location
+    )
+    animal = Animal(
+        name=form.name.strip(),
+        species=form.species.strip(),
+        breed=form.breed.strip() or "Sem Raça Definida",
+        size=form.size.strip() or "Médio",
+        age_approx=form.age_approx.strip() or "A avaliar",
+        gender=form.gender.strip() or "A avaliar",
+        status=form.status.strip() or AnimalStatus.ACOLHIDO.value,
+        intake_date=date.today(),
+        neutered=form.is_neutered,
+        location=resolved_location,
+        temporary_home_id=home_id,
+        microchip="",
+        rescue_notes=form.rescue_notes.strip(),
+        temperament=form.temperament.strip() or "Em avaliação comportamental.",
+        foster_history_text=(
+            f"{date.today().strftime('%d/%m/%Y')} - Entrada: {resolved_location}"
+        ),
+    )
+    db.add(animal)
+    db.commit()
+    db.refresh(animal)
+    return animal
+
+
+def update_animal(db: Session, animal_id: int, form: AnimalForm) -> Animal | None:
+    """Update editable fields of an existing animal and log location changes."""
+    animal = get_animal_by_id(db, animal_id)
+    if animal is None:
+        return None
+
+    old_location = animal.display_location
+    home_id, resolved_location = _resolve_foster_link(
+        db, form.temporary_home_id, form.location
+    )
+
+    animal.name = form.name.strip()
+    animal.species = form.species.strip()
+    animal.breed = form.breed.strip() or "Sem Raça Definida"
+    animal.size = form.size.strip() or "Médio"
+    animal.age_approx = form.age_approx.strip() or "A avaliar"
+    animal.gender = form.gender.strip() or "A avaliar"
+    animal.status = form.status.strip() or animal.status
+    animal.neutered = form.is_neutered
+    animal.temperament = form.temperament.strip()
+    animal.rescue_notes = form.rescue_notes.strip()
+    animal.temporary_home_id = (
+        None if animal.status == AnimalStatus.ADOTADO.value else home_id
+    )
+    animal.location = resolved_location
+
+    if resolved_location != old_location and resolved_location:
+        today_br = date.today().strftime("%d/%m/%Y")
+        history_line = f"{today_br} - Transferido para: {resolved_location}"
+        animal.foster_history_text = (
+            f"{history_line}\n{animal.foster_history_text}"
+            if animal.foster_history_text
+            else history_line
+        )
+
+    db.commit()
+    db.refresh(animal)
+    return animal
+
+
+def delete_animal(db: Session, animal_id: int) -> list[str] | None:
+    """Delete an animal record and return photo filenames for disk cleanup."""
+    animal = get_animal_by_id(db, animal_id)
+    if animal is None:
+        return None
+    photo_filenames = [photo.filename for photo in animal.photos]
+    db.delete(animal)
+    db.commit()
+    return photo_filenames
 
 
 def add_animal_photo(
@@ -290,12 +548,11 @@ def add_animal_photo(
     is_primary: bool = False,
 ) -> AnimalPhoto:
     """Attach a downscaled photo record to an animal."""
-    existing_count = len(
-        list(
-            db.scalars(
-                select(AnimalPhoto).where(AnimalPhoto.animal_id == animal_id)
-            ).all()
+    existing_count = (
+        db.scalar(
+            select(func.count(AnimalPhoto.id)).where(AnimalPhoto.animal_id == animal_id)
         )
+        or 0
     )
     photo = AnimalPhoto(
         animal_id=animal_id,
@@ -314,7 +571,7 @@ def get_animal_photo_by_id(db: Session, photo_id: int) -> AnimalPhoto | None:
 
 
 def set_primary_animal_photo(db: Session, animal_id: int, photo_id: int) -> bool:
-    """Mark one photo as the primary photo for an animal."""
+    """Mark one photo as the primary cover photo for an animal."""
     photos = list(
         db.scalars(select(AnimalPhoto).where(AnimalPhoto.animal_id == animal_id)).all()
     )
@@ -352,113 +609,21 @@ def delete_animal_photo(db: Session, animal_id: int, photo_id: int) -> str | Non
     return filename
 
 
-def create_animal(
-    db: Session,
-    name: str,
-    species: str,
-    size: str,
-    location: str,
-    rescue_notes: str,
-    breed: str = "Sem Raça Definida",
-    age_approx: str = "A avaliar",
-    gender: str = "A avaliar",
-    status: str = "Acolhido",
-    neutered: bool = False,
-    temperament: str = "",
-) -> Animal:
-    """Persist a newly rescued animal."""
-    animal = Animal(
-        name=name.strip(),
-        species=species.strip(),
-        breed=breed.strip() or "Sem Raça Definida",
-        size=size.strip(),
-        age_approx=age_approx.strip() or "A avaliar",
-        gender=gender.strip() or "A avaliar",
-        status=status.strip() or "Acolhido",
-        intake_date="Hoje",
-        neutered=neutered,
-        location=location.strip(),
-        microchip="",
-        rescue_notes=rescue_notes.strip(),
-        temperament=temperament.strip() or "Em avaliação comportamental.",
-        foster_history_text=f"Entrada: {location.strip()}",
-    )
-    db.add(animal)
-    db.commit()
-    db.refresh(animal)
-    return animal
-
-
-def update_animal(
-    db: Session,
-    animal_id: int,
-    updates: dict[str, object],
-) -> Animal | None:
-    """Update editable fields of an existing animal and log location changes."""
-    animal = get_animal_by_id(db, animal_id)
-    if animal is None:
-        return None
-
-    old_location = animal.location
-    for field_name in (
-        "name",
-        "species",
-        "breed",
-        "size",
-        "age_approx",
-        "gender",
-        "status",
-        "location",
-        "temperament",
-        "rescue_notes",
-    ):
-        if field_name in updates:
-            setattr(animal, field_name, str(updates[field_name]).strip())
-
-    if "neutered" in updates:
-        animal.neutered = bool(updates["neutered"])
-
-    if animal.location != old_location and animal.location:
-        history_line = f"Transferido para: {animal.location}"
-        if animal.foster_history_text:
-            animal.foster_history_text = f"{history_line}\n{animal.foster_history_text}"
-        else:
-            animal.foster_history_text = history_line
-
-    db.commit()
-    db.refresh(animal)
-    return animal
-
-
-def delete_animal(db: Session, animal_id: int) -> bool:
-    """Delete an animal record by ID."""
-    animal = db.get(Animal, animal_id)
-    if animal is None:
-        return False
-    db.delete(animal)
-    db.commit()
-    return True
-
-
 def add_clinical_event(
     db: Session,
     animal_id: int,
-    title: str,
-    veterinarian: str,
-    notes: str,
-    date_str: str = "Hoje",
+    form: ClinicalEventForm,
 ) -> ClinicalEvent | None:
-    """Append a clinical event to an animal's record."""
-    animal = db.get(Animal, animal_id)
-    if animal is None:
+    """Append a partner veterinary visit note to an animal's record."""
+    if db.get(Animal, animal_id) is None:
         return None
     event = ClinicalEvent(
         animal_id=animal_id,
-        date=date_str,
-        title=title.strip(),
+        event_date=date.today(),
+        title=form.title.strip(),
         category="Atendimento",
-        veterinarian=veterinarian.strip(),
-        notes=notes.strip(),
+        veterinarian=form.veterinarian.strip(),
+        notes=form.notes.strip(),
     )
     db.add(event)
     db.commit()
@@ -475,32 +640,37 @@ def list_stock(
     db: Session,
     category: str = "",
     query: str = "",
+    limit: int | None = None,
 ) -> list[StockItem]:
-    """List inventory lots with optional category and free-text filters."""
+    """List inventory items with optional accent-insensitive filters."""
     items = list(db.scalars(select(StockItem).order_by(StockItem.id.asc())).all())
     selected_cat = _fold(category)
     q = _fold(query)
-    medicine_cats = {"antibiotico", "anti-inflamatorio", "antiparasitario"}
 
-    filtered: list[StockItem] = []
-    for item in items:
-        cat_folded = _fold(item.category)
-        if selected_cat == "medicamentos":
-            matches_cat = cat_folded in medicine_cats
-        elif selected_cat:
-            matches_cat = cat_folded == selected_cat
-        else:
-            matches_cat = True
+    if selected_cat or q:
+        items = [
+            item
+            for item in items
+            if (not selected_cat or _fold(item.category) == selected_cat)
+            and (
+                not q
+                or q in _fold(item.name)
+                or q in _fold(item.category)
+                or q in _fold(item.lot_number)
+            )
+        ]
 
-        matches_query = (
-            not q
-            or q in _fold(item.name)
-            or q in _fold(item.lot_number)
-            or q in cat_folded
-        )
-        if matches_cat and matches_query:
-            filtered.append(item)
-    return filtered
+    return items[:limit] if limit is not None else items
+
+
+def list_critical_stock(db: Session) -> list[StockItem]:
+    """Return only stock items currently at or below minimum threshold."""
+    stmt = (
+        select(StockItem)
+        .where(StockItem.status.in_(_CRITICAL_STOCK_STATUSES))
+        .order_by(StockItem.id.asc())
+    )
+    return list(db.scalars(stmt).all())
 
 
 def get_stock_item_by_id(db: Session, item_id: int) -> StockItem | None:
@@ -508,34 +678,75 @@ def get_stock_item_by_id(db: Session, item_id: int) -> StockItem | None:
     return db.get(StockItem, item_id)
 
 
+def _compute_stock_status(quantity: int, min_quantity: int) -> str:
+    """Compute canonical stock status from current quantity and threshold."""
+    if quantity <= min_quantity:
+        return StockStatus.CRITICO.value
+    return StockStatus.NORMAL.value
+
+
 def create_stock_item(
     db: Session,
-    name: str,
-    category: str,
-    quantity: int,
-    unit: str,
-    min_quantity: int,
+    form: StockItemForm,
     image_filename: str | None = None,
 ) -> StockItem:
     """Create a new supply item in NGO inventory."""
-    qty = max(0, quantity)
-    min_qty = max(0, min_quantity)
-    status = "Estoque Critico" if qty <= min_qty else "Normal"
+    qty = max(0, form.quantity)
+    min_qty = max(0, form.min_quantity)
     item = StockItem(
-        name=name.strip(),
-        category=category.strip(),
+        name=form.name.strip(),
+        category=form.category.strip(),
         quantity=qty,
-        unit=unit.strip() or "un",
+        unit=form.unit.strip() or "un",
         lot_number="—",
         expiration_date="—",
         min_quantity=min_qty,
-        status=status,
+        status=_compute_stock_status(qty, min_qty),
         image_filename=image_filename,
     )
     db.add(item)
     db.commit()
     db.refresh(item)
     return item
+
+
+def update_stock_item(
+    db: Session,
+    item_id: int,
+    form: StockItemForm,
+    new_image_filename: str | None = None,
+) -> tuple[StockItem | None, str | None]:
+    """Update a stock item and return (updated_item, replaced_old_image_filename)."""
+    item = db.get(StockItem, item_id)
+    if item is None:
+        return None, None
+
+    replaced_image: str | None = None
+    item.name = form.name.strip()
+    item.category = form.category.strip()
+    item.quantity = max(0, form.quantity)
+    item.unit = form.unit.strip() or "un"
+    item.min_quantity = max(0, form.min_quantity)
+    item.status = _compute_stock_status(item.quantity, item.min_quantity)
+
+    if new_image_filename is not None:
+        replaced_image = item.image_filename
+        item.image_filename = new_image_filename
+
+    db.commit()
+    db.refresh(item)
+    return item, replaced_image
+
+
+def delete_stock_item(db: Session, item_id: int) -> tuple[bool, str | None]:
+    """Delete a stock item and return (deleted, image_filename_for_cleanup)."""
+    item = db.get(StockItem, item_id)
+    if item is None:
+        return False, None
+    old_image = item.image_filename
+    db.delete(item)
+    db.commit()
+    return True, old_image
 
 
 def register_stock_movement(
@@ -555,11 +766,7 @@ def register_stock_movement(
     else:
         item.quantity += delta
 
-    if item.quantity <= item.min_quantity:
-        item.status = "Estoque Critico"
-    elif item.status == "Estoque Critico":
-        item.status = "Normal"
-
+    item.status = _compute_stock_status(item.quantity, item.min_quantity)
     db.commit()
     db.refresh(item)
     return item
@@ -571,10 +778,13 @@ def register_stock_movement(
 
 
 def list_temporary_homes(db: Session) -> list[TemporaryHome]:
-    """List registered volunteer foster homes."""
-    return list(
-        db.scalars(select(TemporaryHome).order_by(TemporaryHome.id.asc())).all()
+    """List registered volunteer foster homes with hosted animals eagerly loaded."""
+    stmt = (
+        select(TemporaryHome)
+        .options(selectinload(TemporaryHome.animals))
+        .order_by(TemporaryHome.id.asc())
     )
+    return list(db.scalars(stmt).all())
 
 
 def get_temporary_home_by_id(db: Session, home_id: int) -> TemporaryHome | None:
@@ -582,20 +792,13 @@ def get_temporary_home_by_id(db: Session, home_id: int) -> TemporaryHome | None:
     return db.get(TemporaryHome, home_id)
 
 
-def create_temporary_home(
-    db: Session,
-    volunteer_name: str,
-    contact: str,
-    neighborhood: str,
-    capacity: int,
-) -> TemporaryHome:
+def create_temporary_home(db: Session, form: FosterHomeForm) -> TemporaryHome:
     """Register a new volunteer foster home."""
     home = TemporaryHome(
-        volunteer_name=volunteer_name.strip(),
-        contact=contact.strip(),
-        neighborhood=neighborhood.strip(),
-        capacity=max(1, capacity),
-        active_animals_csv="",
+        volunteer_name=form.volunteer_name.strip(),
+        contact=form.contact.strip(),
+        neighborhood=form.neighborhood.strip(),
+        capacity=max(1, form.capacity),
     )
     db.add(home)
     db.commit()
@@ -606,19 +809,23 @@ def create_temporary_home(
 def update_temporary_home(
     db: Session,
     home_id: int,
-    volunteer_name: str,
-    contact: str,
-    neighborhood: str,
-    capacity: int,
+    form: FosterHomeForm,
 ) -> TemporaryHome | None:
-    """Update an existing volunteer foster home."""
+    """Update an existing volunteer foster home and sync linked animal labels."""
     home = db.get(TemporaryHome, home_id)
     if home is None:
         return None
-    home.volunteer_name = volunteer_name.strip()
-    home.contact = contact.strip()
-    home.neighborhood = neighborhood.strip()
-    home.capacity = max(1, capacity)
+    home.volunteer_name = form.volunteer_name.strip()
+    home.contact = form.contact.strip()
+    home.neighborhood = form.neighborhood.strip()
+    home.capacity = max(1, form.capacity)
+
+    linked_animals = list(
+        db.scalars(select(Animal).where(Animal.temporary_home_id == home.id)).all()
+    )
+    for animal in linked_animals:
+        animal.location = home.display_label
+
     db.commit()
     db.refresh(home)
     return home
@@ -635,8 +842,11 @@ def delete_temporary_home(db: Session, home_id: int) -> bool:
 
 
 def list_adoptions(db: Session) -> list[AdoptionTerm]:
-    """List recorded adoptions."""
-    return list(db.scalars(select(AdoptionTerm).order_by(AdoptionTerm.id.desc())).all())
+    """List recorded adoptions ordered from most recent to oldest."""
+    stmt = select(AdoptionTerm).order_by(
+        AdoptionTerm.adoption_date.desc(), AdoptionTerm.id.desc()
+    )
+    return list(db.scalars(stmt).all())
 
 
 def get_adoption_by_id(db: Session, adoption_id: int) -> AdoptionTerm | None:
@@ -644,69 +854,67 @@ def get_adoption_by_id(db: Session, adoption_id: int) -> AdoptionTerm | None:
     return db.get(AdoptionTerm, adoption_id)
 
 
+def create_adoption_record(
+    db: Session,
+    form: AdoptionForm,
+) -> AdoptionTerm | None:
+    """Register an adoption, link animal_id, and mark the animal as Adopted."""
+    animal = db.get(Animal, form.animal_id)
+    if animal is None:
+        return None
+    term = AdoptionTerm(
+        animal_id=animal.id,
+        adopter_name=form.adopter_name.strip(),
+        adopter_cpf=form.adopter_cpf.strip(),
+        adopter_contact=form.adopter_contact.strip(),
+        adopter_address=form.adopter_address.strip(),
+        animal_name=animal.name,
+        animal_species=animal.species,
+        adoption_date=date.today(),
+        status="Concluída",
+    )
+    animal.status = AnimalStatus.ADOTADO.value
+    animal.temporary_home_id = None
+    animal.location = f"Adotado - {form.adopter_name.strip()}"
+    db.add(term)
+    db.commit()
+    db.refresh(term)
+    return term
+
+
 def update_adoption_record(
     db: Session,
     adoption_id: int,
-    adopter_name: str,
-    adopter_cpf: str,
-    adopter_contact: str,
-    adopter_address: str,
-    adoption_date: str,
+    form: AdoptionUpdateForm,
 ) -> AdoptionTerm | None:
     """Update an existing adoption record."""
     term = db.get(AdoptionTerm, adoption_id)
     if term is None:
         return None
-    term.adopter_name = adopter_name.strip()
-    term.adopter_cpf = adopter_cpf.strip()
-    term.adopter_contact = adopter_contact.strip()
-    term.adopter_address = adopter_address.strip()
-    if adoption_date.strip():
-        term.adoption_date = adoption_date.strip()
+    term.adopter_name = form.adopter_name.strip()
+    term.adopter_cpf = form.adopter_cpf.strip()
+    term.adopter_contact = form.adopter_contact.strip()
+    term.adopter_address = form.adopter_address.strip()
+    if form.adoption_date.strip():
+        term.adoption_date = parse_br_date(form.adoption_date)
     db.commit()
     db.refresh(term)
     return term
 
 
 def delete_adoption_record(db: Session, adoption_id: int) -> bool:
-    """Delete an adoption record by ID."""
+    """Delete an adoption record and restore linked animal status if still Adopted."""
     term = db.get(AdoptionTerm, adoption_id)
     if term is None:
         return False
+    if term.animal_id is not None:
+        animal = db.get(Animal, term.animal_id)
+        if animal is not None and animal.status == AnimalStatus.ADOTADO.value:
+            animal.status = AnimalStatus.ACOLHIDO.value
+            animal.location = "Não informada"
     db.delete(term)
     db.commit()
     return True
-
-
-def create_adoption_record(
-    db: Session,
-    animal_id: int,
-    adopter_name: str,
-    adopter_cpf: str,
-    adopter_contact: str,
-    adopter_address: str,
-    adoption_date: str,
-) -> AdoptionTerm | None:
-    """Register an adoption and mark the animal as Adopted."""
-    animal = db.get(Animal, animal_id)
-    if animal is None:
-        return None
-    term = AdoptionTerm(
-        adopter_name=adopter_name.strip(),
-        adopter_cpf=adopter_cpf.strip(),
-        adopter_contact=adopter_contact.strip(),
-        adopter_address=adopter_address.strip(),
-        animal_name=animal.name,
-        animal_species=animal.species,
-        adoption_date=adoption_date,
-        status="Concluida",
-    )
-    animal.status = "Adotado"
-    animal.location = f"Adotado - {adopter_name.strip()}"
-    db.add(term)
-    db.commit()
-    db.refresh(term)
-    return term
 
 
 # ---------------------------------------------------------------------------
@@ -719,11 +927,16 @@ def list_financial_transactions(
     tx_type: str = "",
     category: str = "",
 ) -> list[FinancialTransaction]:
-    """List financial transactions with optional type and category filters."""
-    stmt = select(FinancialTransaction).order_by(FinancialTransaction.id.desc())
+    """List financial transactions with optional accent-insensitive filters."""
+    stmt = select(FinancialTransaction).order_by(
+        FinancialTransaction.tx_date.desc(), FinancialTransaction.id.desc()
+    )
     items = list(db.scalars(stmt).all())
     t_filter = _fold(tx_type)
     c_filter = _fold(category)
+
+    if not t_filter and not c_filter:
+        return items
 
     return [
         tx
@@ -733,6 +946,19 @@ def list_financial_transactions(
     ]
 
 
+def list_pending_expenses(db: Session) -> list[FinancialTransaction]:
+    """Return pending expense transactions for dashboard alerts."""
+    stmt = (
+        select(FinancialTransaction)
+        .where(
+            FinancialTransaction.tx_type.in_(_EXPENSE_TYPES),
+            FinancialTransaction.status == TransactionStatus.PENDENTE.value,
+        )
+        .order_by(FinancialTransaction.tx_date.desc(), FinancialTransaction.id.desc())
+    )
+    return list(db.scalars(stmt).all())
+
+
 def calculate_financial_summary(
     transactions: list[FinancialTransaction],
 ) -> FinancialSummary:
@@ -740,17 +966,19 @@ def calculate_financial_summary(
     income = sum(
         tx.amount_cents
         for tx in transactions
-        if tx.tx_type == "Entrada" and tx.status == "Pago"
+        if tx.tx_type == TransactionType.ENTRADA.value
+        and tx.status == TransactionStatus.PAGO.value
     )
     expense = sum(
         tx.amount_cents
         for tx in transactions
-        if tx.tx_type == "Saida" and tx.status == "Pago"
+        if tx.tx_type in _EXPENSE_TYPES and tx.status == TransactionStatus.PAGO.value
     )
     pending = sum(
         tx.amount_cents
         for tx in transactions
-        if tx.tx_type == "Saida" and tx.status == "Pendente"
+        if tx.tx_type in _EXPENSE_TYPES
+        and tx.status == TransactionStatus.PENDENTE.value
     )
     return FinancialSummary(
         total_income_cents=income,
@@ -776,497 +1004,7 @@ def mark_transaction_paid(db: Session, tx_id: int) -> FinancialTransaction | Non
     tx = db.get(FinancialTransaction, tx_id)
     if tx is None:
         return None
-    tx.status = "Pago"
+    tx.status = TransactionStatus.PAGO.value
     db.commit()
     db.refresh(tx)
     return tx
-
-
-# ---------------------------------------------------------------------------
-# Idempotent Initial Seed
-# ---------------------------------------------------------------------------
-
-
-def seed_initial_data(db: Session) -> None:
-    """Populate initial NGO data if the database is empty."""
-    if db.scalar(select(Usuario.id).limit(1)) is None:
-        db.add_all(
-            [
-                Usuario(
-                    nome="Coordenacao Patas e Pelos",
-                    email="coordenacao@patasepelos.org.br",
-                    senha_hash=hash_password("prototipo2026"),
-                    role="admin",
-                    ativo=True,
-                ),
-                Usuario(
-                    nome="Lucia Schmidt",
-                    email="lucia.voluntaria@patasepelos.org.br",
-                    senha_hash=hash_password("voluntario2026"),
-                    role="voluntario",
-                    ativo=True,
-                ),
-            ]
-        )
-        db.commit()
-
-    if db.scalar(select(Animal.id).limit(1)) is None:
-        _seed_animals(db)
-
-    if db.scalar(select(StockItem.id).limit(1)) is None:
-        _seed_stock(db)
-
-    if db.scalar(select(TemporaryHome.id).limit(1)) is None:
-        _seed_foster_and_adoptions(db)
-
-    if db.scalar(select(FinancialTransaction.id).limit(1)) is None:
-        _seed_financial(db)
-
-
-def _seed_animals(db: Session) -> None:
-    """Insert initial animals, vaccines, and clinical records."""
-    pipoca = Animal(
-        name="Pipoca",
-        species="Canina",
-        breed="Sem Raça Definida",
-        size="Médio (14 kg)",
-        age_approx="2 anos",
-        gender="Fêmea",
-        status="Em Tratamento",
-        intake_date="12/08/2026",
-        neutered=True,
-        location="Clínica Veterinária Parceira",
-        microchip="90011800294101",
-        rescue_notes=(
-            "Resgatada com fratura na pata traseira direita no Bairro Bela Uniao."
-        ),
-        temperament="Carinhosa e tranquila, em recuperacao ortopedica.",
-        foster_history_text=(
-            "12/08/2026 - Atual: Internacao e recuperacao na Clinica Parceira."
-        ),
-        vaccines=[
-            VaccineRecord(
-                name="Vacina V10",
-                date_applied="15/08/2026",
-                next_due_date="15/08/2027",
-                lot="V10-8842",
-                record_type="Vacina",
-                status="Em dia",
-            ),
-            VaccineRecord(
-                name="Antirrabica",
-                date_applied="15/08/2026",
-                next_due_date="15/08/2027",
-                lot="RAB-2026-X",
-                record_type="Vacina",
-                status="Em dia",
-            ),
-            VaccineRecord(
-                name="Drontal Plus 10kg",
-                date_applied="20/08/2026",
-                next_due_date="20/11/2026",
-                lot="DRT-5521",
-                record_type="Vermifugo",
-                status="Reforco proximo",
-            ),
-        ],
-        clinical_events=[
-            ClinicalEvent(
-                date="12/08/2026",
-                title="Triagem inicial de resgate",
-                category="Triagem",
-                veterinarian="Dra. Camila Ferreira (CRMV-RS 14820)",
-                notes="Radiografia confirmou fratura fechada em femur direito.",
-            ),
-            ClinicalEvent(
-                date="18/08/2026",
-                title="Osteossintese de femur direito",
-                category="Cirurgia",
-                veterinarian="Dr. Rafael Bastos (CRMV-RS 11904)",
-                notes="Procedimento concluido sem intercorrencias.",
-            ),
-            ClinicalEvent(
-                date="24/09/2026",
-                title="Reavaliacao pos-operatoria ortopedica",
-                category="Consulta",
-                veterinarian="Dra. Camila Ferreira (CRMV-RS 14820)",
-                notes="Cicatrizacao adequada. Manter Meloxicam 2mg por 6 dias.",
-            ),
-        ],
-    )
-
-    thor = Animal(
-        name="Thor",
-        species="Canina",
-        breed="Mix Labrador",
-        size="Grande (28 kg)",
-        age_approx="3 anos",
-        gender="Macho",
-        status="Lar Temporario",
-        intake_date="05/06/2026",
-        neutered=True,
-        location="Lar Temporario - Casa da Voluntaria Lucia",
-        microchip="90011800294102",
-        rescue_notes=(
-            "Encontrado abandonado na ERS-342. Extremamente docil com criancas."
-        ),
-        temperament="Muito docil, brincalhao e sociavel com criancas e caes.",
-        foster_history_text=(
-            "15/06/2026 - Atual: Lar Temporario de Lucia Schmidt (Centro).\n"
-            "05/06/2026 - 15/06/2026: Quarentena na Sede Canil Central."
-        ),
-        vaccines=[
-            VaccineRecord(
-                name="Vacina V10",
-                date_applied="10/06/2026",
-                next_due_date="10/10/2026",
-                lot="V10-7711",
-                record_type="Vacina",
-                status="Pendente",
-            ),
-        ],
-        clinical_events=[
-            ClinicalEvent(
-                date="22/07/2026",
-                title="Alta dermatologica",
-                category="Consulta",
-                veterinarian="Dra. Camila Ferreira (CRMV-RS 14820)",
-                notes="Pele totalmente recuperada apos protocolo com Simparic.",
-            ),
-        ],
-    )
-
-    mel = Animal(
-        name="Mel",
-        species="Felina",
-        breed="Siames Mestico",
-        size="Pequeno (3,1 kg)",
-        age_approx="8 meses",
-        gender="Femea",
-        status="Acolhido",
-        intake_date="20/09/2026",
-        neutered=False,
-        location="Gatil Central - Modulo B",
-        microchip="90011800294103",
-        rescue_notes="Ninhada resgatada em terreno baldio. Castracao agendada.",
-        temperament="Curiosa, calma e adaptada a caixa de areia.",
-        foster_history_text="20/09/2026 - Atual: Gatil Central - Modulo B.",
-        vaccines=[
-            VaccineRecord(
-                name="Vacina Felina V4",
-                date_applied="21/09/2026",
-                next_due_date="21/10/2026",
-                lot="FEL-4091",
-                record_type="Vacina",
-                status="Pendente",
-            ),
-        ],
-        clinical_events=[
-            ClinicalEvent(
-                date="21/09/2026",
-                title="Testagem FIV/FeLV e primeira dose V4",
-                category="Exame",
-                veterinarian="Dra. Camila Ferreira (CRMV-RS 14820)",
-                notes="Resultado negativo para retroviroses.",
-            ),
-        ],
-    )
-
-    barao = Animal(
-        name="Barao",
-        species="Canina",
-        breed="Pastor Alemao Mestico",
-        size="Grande (32 kg)",
-        age_approx="5 anos",
-        gender="Macho",
-        status="Disponivel para Adocao",
-        intake_date="14/03/2026",
-        neutered=True,
-        location="Canil Central - Baia 1",
-        microchip="90011800294104",
-        rescue_notes=("Resgate em situacao de maus-tratos. Plenamente recuperado."),
-        temperament="Protetor, equilibrado e ideal para patio amplo e cercado.",
-        foster_history_text="14/03/2026 - Atual: Canil Central - Baia 1.",
-        vaccines=[
-            VaccineRecord(
-                name="Vacina V10",
-                date_applied="20/03/2026",
-                next_due_date="20/03/2027",
-                lot="V10-6540",
-                record_type="Vacina",
-                status="Em dia",
-            ),
-            VaccineRecord(
-                name="Antirrabica",
-                date_applied="20/03/2026",
-                next_due_date="20/03/2027",
-                lot="RAB-2026-X",
-                record_type="Vacina",
-                status="Em dia",
-            ),
-        ],
-        clinical_events=[
-            ClinicalEvent(
-                date="12/05/2026",
-                title="Liberacao clinica para adocao",
-                category="Consulta",
-                veterinarian="Dra. Camila Ferreira (CRMV-RS 14820)",
-                notes="Protocolo vacinal completo e comportamento estavel.",
-            ),
-        ],
-    )
-
-    luna = Animal(
-        name="Luna",
-        species="Felina",
-        breed="Frajola",
-        size="Pequeno (3,8 kg)",
-        age_approx="1 ano",
-        gender="Fêmea",
-        status="Adotado",
-        intake_date="10/05/2026",
-        neutered=True,
-        location="Adotada - Familia Souza",
-        microchip="90011800294105",
-        rescue_notes="Adocao concluida em setembro. Pos-adocao ativo.",
-        temperament="Docial e apegada a pessoas.",
-        foster_history_text=(
-            "15/09/2026 - Atual: Adotada por Ana Paula de Souza.\n"
-            "10/05/2026 - 15/09/2026: Gatil Central - Modulo A."
-        ),
-        vaccines=[
-            VaccineRecord(
-                name="Vacina Felina V4",
-                date_applied="15/05/2026",
-                next_due_date="15/05/2027",
-                lot="FEL-3312",
-                record_type="Vacina",
-                status="Em dia",
-            ),
-        ],
-        clinical_events=[
-            ClinicalEvent(
-                date="15/09/2026",
-                title="Check-up pre-adocao",
-                category="Consulta",
-                veterinarian="Dra. Camila Ferreira (CRMV-RS 14820)",
-                notes="Animal saudavel, entregue com carteirinha atualizada.",
-            ),
-        ],
-    )
-
-    amora = Animal(
-        name="Amora",
-        species="Felina",
-        breed="Tigrada",
-        size="Pequeno (3,4 kg)",
-        age_approx="1 ano e 4 meses",
-        gender="Fêmea",
-        status="Disponível para Adoção",
-        intake_date="02/07/2026",
-        neutered=True,
-        location="Gatil Central - Modulo A",
-        microchip="90011800294106",
-        rescue_notes="Resgatada filhote perto da rodoviaria. Saudavel e castrada.",
-        temperament="Muito carinhosa, se da bem com outros gatos e apartamento.",
-        foster_history_text="02/07/2026 - Atual: Gatil Central - Modulo A.",
-        vaccines=[
-            VaccineRecord(
-                name="Vacina Felina V4",
-                date_applied="10/07/2026",
-                next_due_date="10/07/2027",
-                lot="FEL-3902",
-                record_type="Vacina",
-                status="Em dia",
-            ),
-        ],
-        clinical_events=[
-            ClinicalEvent(
-                date="01/08/2026",
-                title="Castracao e liberacao para adocao",
-                category="Cirurgia",
-                veterinarian="Dra. Camila Ferreira (CRMV-RS 14820)",
-                notes="FIV/FeLV negativo, pronta para adocao responsavel.",
-            ),
-        ],
-    )
-
-    db.add_all([pipoca, thor, mel, barao, luna, amora])
-    db.commit()
-
-
-def _seed_stock(db: Session) -> None:
-    """Insert initial NGO supplies (food, litter, hygiene, and accessories)."""
-    db.add_all(
-        [
-            StockItem(
-                name="Racao Seca Caes Adultos (Saco 15kg)",
-                category="Racao",
-                quantity=12,
-                unit="sacos",
-                lot_number="RC-AD-15",
-                expiration_date="05/03/2027",
-                min_quantity=6,
-                status="Normal",
-            ),
-            StockItem(
-                name="Racao Seca Caes Filhotes (Saco 10kg)",
-                category="Racao",
-                quantity=2,
-                unit="sacos",
-                lot_number="RC-FL-10",
-                expiration_date="10/12/2026",
-                min_quantity=4,
-                status="Estoque Critico",
-            ),
-            StockItem(
-                name="Racao Gatos Castrados (Saco 10kg)",
-                category="Racao",
-                quantity=5,
-                unit="sacos",
-                lot_number="RC-GT-10",
-                expiration_date="20/04/2027",
-                min_quantity=3,
-                status="Normal",
-            ),
-            StockItem(
-                name="Areia Sanitaria para Gatos (4kg)",
-                category="Higiene",
-                quantity=3,
-                unit="pacotes",
-                lot_number="AR-04",
-                expiration_date="—",
-                min_quantity=5,
-                status="Estoque Critico",
-            ),
-            StockItem(
-                name="Tapete Higienico Descartavel (30 un)",
-                category="Higiene",
-                quantity=8,
-                unit="pacotes",
-                lot_number="TP-30",
-                expiration_date="—",
-                min_quantity=4,
-                status="Normal",
-            ),
-            StockItem(
-                name="Coleiras e Guias Sortidas",
-                category="Acessorios",
-                quantity=14,
-                unit="unidades",
-                lot_number="AC-01",
-                expiration_date="—",
-                min_quantity=5,
-                status="Normal",
-            ),
-        ]
-    )
-    db.commit()
-
-
-def _seed_foster_and_adoptions(db: Session) -> None:
-    """Insert initial temporary homes and completed adoption terms."""
-    db.add_all(
-        [
-            TemporaryHome(
-                volunteer_name="Lucia Schmidt",
-                contact="(55) 99611-2233",
-                neighborhood="Centro",
-                capacity=2,
-                active_animals_csv="Thor",
-            ),
-            TemporaryHome(
-                volunteer_name="Carlos Eduardo Silveira",
-                contact="(55) 98144-5566",
-                neighborhood="Vila Campina",
-                capacity=3,
-                active_animals_csv="",
-            ),
-            TemporaryHome(
-                volunteer_name="Mariana Weber",
-                contact="(55) 99922-7788",
-                neighborhood="Bela Uniao",
-                capacity=1,
-                active_animals_csv="",
-            ),
-        ]
-    )
-    db.add(
-        AdoptionTerm(
-            adopter_name="Ana Paula de Souza",
-            adopter_cpf="987.654.321-00",
-            adopter_contact="(55) 99188-4455",
-            adopter_address="Rua Uruguai, 450 - Horizontina/RS",
-            animal_name="Luna",
-            animal_species="Felina",
-            adoption_date="15/09/2026",
-            status="Concluida",
-        )
-    )
-    db.commit()
-
-
-def _seed_financial(db: Session) -> None:
-    """Insert initial realistic NGO financial transactions."""
-    db.add_all(
-        [
-            FinancialTransaction(
-                tx_date="05/09/2026",
-                tx_type="Entrada",
-                category="Doacao PIX",
-                description="Campanha mensal de padrinhos (18 apoiadores)",
-                amount_cents=145000,
-                payment_method="PIX",
-                status="Pago",
-                related_animal=None,
-                created_by="coordenacao@patasepelos.org.br",
-            ),
-            FinancialTransaction(
-                tx_date="12/09/2026",
-                tx_type="Entrada",
-                category="Rifa / Brecho",
-                description="Brecho solidario na Praca 25 de Julho",
-                amount_cents=82000,
-                payment_method="Dinheiro",
-                status="Pago",
-                related_animal=None,
-                created_by="coordenacao@patasepelos.org.br",
-            ),
-            FinancialTransaction(
-                tx_date="16/09/2026",
-                tx_type="Saida",
-                category="Racao",
-                description="Compra de 180kg Racao Adulto Premium (Lote RC-20260901)",
-                amount_cents=96000,
-                payment_method="Transferencia",
-                status="Pago",
-                related_animal=None,
-                created_by="coordenacao@patasepelos.org.br",
-            ),
-            FinancialTransaction(
-                tx_date="20/09/2026",
-                tx_type="Saida",
-                category="Clinica Veterinaria",
-                description=(
-                    "Fatura cirurgia ortopedica e internacao - Clinica Parceira"
-                ),
-                amount_cents=68000,
-                payment_method="PIX",
-                status="Pendente",
-                related_animal="Pipoca",
-                created_by="coordenacao@patasepelos.org.br",
-            ),
-            FinancialTransaction(
-                tx_date="22/09/2026",
-                tx_type="Saida",
-                category="Medicamentos",
-                description="Reposicao de vacinas V4 e antibioticos",
-                amount_cents=31500,
-                payment_method="PIX",
-                status="Pago",
-                related_animal="Mel",
-                created_by="lucia.voluntaria@patasepelos.org.br",
-            ),
-        ]
-    )
-    db.commit()
