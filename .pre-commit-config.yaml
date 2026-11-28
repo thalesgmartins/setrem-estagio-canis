@@ -1,11 +1,11 @@
 # pip install pre-commit && pre-commit install
 repos:
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.8.6
+    rev: v0.11.0
     hooks:
-      - id: ruff          # lint (com --fix)
+      - id: ruff
         args: [--fix]
-      - id: ruff-format   # formatação
+      - id: ruff-format
 
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v5.0.0

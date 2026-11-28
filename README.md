@@ -1,82 +1,84 @@
-# Laika — Gestao Operacional (ONG Patas e Pelos)
+# Laika — Gestão Operacional (ONG Patas e Pelos)
 
-Sistema web integrado para gestao de animais acolhidos, lares temporarios, adocoes, estoque de suprimentos (racao, higiene e acessorios), controle financeiro e catalogo publico de adocao da ONG Patas e Pelos.
+Sistema web integrado para gestão de animais acolhidos, lares temporários, adoções, estoque de suprimentos (ração, higiene e acessórios), controle financeiro e catálogo público de adoção da ONG Patas e Pelos.
 
 ## Arquitetura e Stack
 
-- **Backend**: Python 3.12+, FastAPI, SQLAlchemy 2.0, Alembic
-- **Banco de Dados**: PostgreSQL 16 (producao/Docker) ou SQLite (desenvolvimento local)
-- **Autenticacao**: JWT em cookie HTTP-only + Google OAuth 2.0 (com aprovacao de usuarios por administrador)
-- **Frontend**: Jinja2 + HTMX + Tailwind CSS + Material Design Icons (**100% locais em `static/`, sem CDN**)
-- **Conteinerizacao**: Docker + Docker Compose
+- **Backend**: Python 3.12+, FastAPI (roteadores modulares em `api/routes/`), SQLAlchemy 2.0, Alembic
+- **Banco de Dados**: PostgreSQL 17 (produção/Docker) ou SQLite (desenvolvimento local)
+- **Autenticação**: JWT em cookie HTTP-only (`COOKIE_SECURE` automático em HTTPS) + Google OAuth 2.0 (com aprovação de usuários por administrador)
+- **Frontend**: Jinja2 + HTMX + Tailwind CSS + Material Design Icons + Cropper 1:1 local (**100% locais em `static/`, sem CDN**)
+- **Conteinerização**: Docker multi-stage com `uv` (usuário non-root `laika`, UID 1000) + `HEALTHCHECK` (`/health`)
 
-### Modulos Principais
+### Módulos Principais
 
-- **`/` (Visao Geral)**: KPIs operacionais (animais acolhidos, disponiveis p/ adocao, em lar temporario e saldo em caixa) e alertas de estoque baixo e contas pendentes.
-- **`/animais` e `/animais/{id}`**: cadastro, busca/filtro HTMX, edicao completa (incluindo transferencia de lar temporario), historico de consultas em clinicas parceiras e emissao de termo de adocao (`/termo-adocao/{id}`).
-- **`/lares`**: cadastro, edicao e exclusao de lares temporarios voluntarios + registro de adocoes concluidas.
-- **`/estoque`**: controle de racao, higiene e acessorios com cadastro de itens, movimentacoes e ajuste rapido (`-1` / `+1`).
-- **`/financeiro`**: controle de entradas (doacoes PIX, rifas, apadrinhamentos) e saidas (clinicas parceiras, racao, castracoes), marcacao de contas pagas e exportacao CSV (`/financeiro/exportar-csv`).
-- **`/adocao` (Publico — sem login)**: catalogo publico exibindo apenas animais com status `Disponivel para Adocao`, com filtros HTMX e contato via WhatsApp.
-- **`/admin/usuarios` (Somente Admin)**: aprovacao de contas Google pendentes, pre-cadastro de e-mails autorizados e ativacao/desativacao de usuarios.
-- **`/configuracoes`**: alteracao de nome, foto de perfil (salva em `UPLOAD_DIR/avatars/`) e tema (`Escuro` / `Claro`).
+- **`/` (Visão Geral)**: KPIs operacionais calculados via agregações SQL (animais acolhidos, disponíveis p/ adoção, em lar temporário e saldo em caixa) e alertas de estoque baixo e contas pendentes.
+- **`/animais` e `/animais/{id}`**: cadastro com recorte quadrado interativo (1:1 em `1080×1080` WebP), busca/filtro HTMX, edição completa vinculada a lares temporários via FK, galeria de fotos, histórico de consultas em clínicas parceiras e emissão de termo de adoção imprimível (`/termo-adocao/{id}`).
+- **`/lares`**: cadastro, edição e exclusão de lares temporários voluntários + efetivação rápida de adoção a partir do lar + edição/exclusão de adoções concluídas.
+- **`/estoque`**: controle de ração, higiene e acessórios com imagem opcional (`512×512` WebP), edição/exclusão de itens e movimentação de entrada/saída.
+- **`/financeiro`**: controle de entradas e saídas com datas nativas (`Date`), vínculo opcional por animal, marcação de contas pagas e exportação CSV sanitizada (`/financeiro/exportar-csv`).
+- **`/adocao` (Público — sem login)**: catálogo público exibindo apenas animais com status `Disponível para Adoção`, com filtros HTMX, modal de galeria e contato via WhatsApp.
+- **`/admin/usuarios` (Somente Admin)**: aprovação de contas Google pendentes, pré-cadastro de e-mails autorizados, avatares e ativação/desativação de usuários.
+- **`/configuracoes`**: alteração de nome, foto de perfil com recorte 1:1 (`384×384` WebP), tema (`Escuro` / `Claro`) e painel de backups (admins).
+- **`/health`**: endpoint leve de verificação de saúde do banco de dados para Docker Swarm e Traefik.
 
 ---
 
-## Configuracao do Ambiente (`.env`)
-
-Copie o arquivo de exemplo:
+## Configuração do Ambiente (`.env`)
 
 ```bash
 cp .env.example .env
 ```
 
-Principais variaveis:
+Principais variáveis:
 
-| Variavel | Descricao |
+| Variável | Descrição |
 | :--- | :--- |
 | `DATABASE_URL` | String SQLAlchemy (`postgresql+psycopg://postgres:postgres@postgres:5432/laika` no Docker ou `sqlite:///./laika.db` local) |
-| `SECRET_KEY` | Chave secreta usada para assinar tokens JWT |
-| `UPLOAD_DIR` | Diretorio de uploads/avatares (`/tmp/uploads/laika` — montado no volume `laika_uploads` no Docker) |
-| `ADMIN_EMAILS` | Lista de e-mails (separados por virgula) que entram automaticamente como `admin` no login Google |
+| `SECRET_KEY` | Chave secreta usada para assinar tokens JWT (troque obrigatoriamente em produção) |
+| `COOKIE_SECURE` | `true`/`false` (por padrão infere `true` quando `GOOGLE_REDIRECT_URI` usa `https://`) |
+| `UPLOAD_DIR` | Diretório de fotos e avatares (`/tmp/uploads/laika` — montado no volume `laika_uploads` no Docker) |
+| `ADMIN_EMAILS` | Lista de e-mails (separados por vírgula) que entram automaticamente como `admin` no login Google |
 | `GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` | Credenciais OAuth 2.0 do Google Cloud |
 | `GOOGLE_REDIRECT_URI` | URL de callback (`http://localhost:8000/auth/google/callback`) |
-| `ONG_WHATSAPP` | Telefone WhatsApp usado no catalogo publico `/adocao` |
-| `SEED_DEMO_DATA` | `false` (padrao — banco 100% limpo) ou `true` para popular com dados de exemplo |
+| `ONG_WHATSAPP` | Telefone WhatsApp usado no catálogo público `/adocao` |
+| `SEED_DEMO_DATA` | `false` (padrão — banco 100% limpo) ou `true` para popular com dados de exemplo |
 
 ---
 
-## Execucao com Docker (Recomendado)
+## Execução com Docker (Recomendado)
 
 ```bash
 cp .env.example .env
 cp docker-compose.yml.example docker-compose.yml
 cp docker-compose.override.yml.example docker-compose.override.yml
 
-# No .env, aponte DATABASE_URL para o servico postgres:
-# DATABASE_URL=postgresql+psycopg://postgres:postgres@postgres:5432/laika
-
 docker compose up --build
 ```
+
+> **Permissões em bind mounts (Docker Swarm / Linux):** a imagem roda com o usuário não-root `laika` (`UID 1000` / `GID 1000`). Caso utilize diretórios do host montados como bind mount (ex.: `/server/laika/uploads` e `/server/laika/backups`), ajuste a propriedade uma única vez no servidor:
+> ```bash
+> chown -R 1000:1000 /server/laika/uploads /server/laika/backups
+> ```
 
 ### Resetar para um banco 100% em branco
 
 Com `SEED_DEMO_DATA=false` no `.env`:
 
 ```bash
-# Se estiver usando Docker + PostgreSQL (apaga o volume do banco e recria limpo):
+# Docker + PostgreSQL:
 docker compose down -v
 docker compose up -d --build
 
-# Se estiver rodando localmente com SQLite:
+# Local com SQLite:
 rm -f laika.db
 ```
 
-As migracoes do Alembic sao aplicadas automaticamente na inicializacao da aplicacao (`alembic upgrade head`).
+As migrações do Alembic são aplicadas automaticamente na inicialização da aplicação (`alembic upgrade head`).
 
 ---
 
-## Execucao Local (sem Docker)
+## Execução Local (sem Docker)
 
 ```bash
 uv sync
@@ -85,19 +87,19 @@ uv run uvicorn setrem_estagio_canis.main:app --reload --port 8000
 
 Acesse:
 - Painel interno: `http://localhost:8000`
-- Catalogo publico de adocao: `http://localhost:8000/adocao`
+- Catálogo público de adoção: `http://localhost:8000/adocao`
 
 ---
 
 ## Build Local de Assets (Tailwind CSS, HTMX e MDI)
 
-Os assets estaticos ficam versionados em `setrem_estagio_canis/static/`:
+Os assets estáticos ficam versionados em `setrem_estagio_canis/static/`:
 - `static/css/tailwind.min.css` (gerado localmente)
 - `static/css/materialdesignicons.min.css` + `static/fonts/materialdesignicons-webfont.woff2`
-- `static/js/htmx.min.js`
+- `static/js/htmx.min.js` e `static/js/image-cropper.js`
 - `static/laika-logo.svg` e `static/favicon.svg`
 
-Sempre que adicionar novas classes Tailwind nos templates HTML, recompile o CSS local com:
+Sempre que adicionar novas classes Tailwind nos templates HTML ou no JS, recompile o CSS local com:
 
 ```bash
 npx tailwindcss@3 -i ./setrem_estagio_canis/static/css/input.css -o ./setrem_estagio_canis/static/css/tailwind.min.css --minify
@@ -105,54 +107,54 @@ npx tailwindcss@3 -i ./setrem_estagio_canis/static/css/input.css -o ./setrem_est
 
 ---
 
-## Testes e Qualidade de Codigo.
+## Testes e Qualidade de Código
 
 ```bash
 uv run pytest
 uv run mypy setrem_estagio_canis tests
-uv run ruff check setrem_estagio_canis tests
-uv run ruff format --check setrem_estagio_canis tests
+uv run ruff check .
+uv run ruff format --check .
 ```
-
 
 ---
 
 ## Rotina Automatizada de Backups (Local + Google Drive)
 
-O Laika possui um modulo dedicado (`setrem_estagio_canis.core.backup`) que gera pacotes compactados `.tar.gz` contendo:
-- Dump consistente do banco de dados (`pg_dump --format=custom` para PostgreSQL ou snapshot atomico via API `sqlite3.backup` para SQLite);
+O Laika possui um módulo dedicado (`setrem_estagio_canis.core.backup`) que gera pacotes compactados `.tar.gz` com escrita atômica e lock de concorrência (`flock`), contendo:
+- Dump consistente do banco de dados (`pg_dump --format=custom` para PostgreSQL ou snapshot atômico via API `sqlite3.backup` para SQLite);
 - Todas as fotos enviadas em `UPLOAD_DIR` (animais, estoque e avatares);
-- `manifest.json` com metadados e checksum SHA-256 do dump.
+- `manifest.json` com metadados, versão e checksum SHA-256 do dump.
 
-### Execucao manual ou agendada
+### Execução manual ou agendada
 
 ```bash
-# Backup unico (manual / cron):
+# Backup único (manual / cron):
 uv run python -m setrem_estagio_canis.core.backup
 
-# Modo servico (usado no container `backup` do Docker / Swarm):
+# Modo serviço (usado no container `backup` do Docker / Swarm):
 uv run python -m setrem_estagio_canis.core.backup --daemon
 ```
 
-Administradores tambem podem gerar e baixar backups diretamente pela aba **Configuracoes** (`/configuracoes`).
+Administradores também podem gerar e baixar backups diretamente pela aba **Configurações** (`/configuracoes`), com sincronização para a nuvem disparada em segundo plano.
 
-### Configurar envio automatico para o Google Drive (`rclone`)
+### Configurar envio automático para o Google Drive (`rclone`)
 
-1. No computador local (com navegador), gere a configuracao OAuth do `rclone`:
+1. No computador local (com navegador), gere a configuração OAuth do `rclone`:
    ```bash
    mkdir -p rclone
    rclone config --config ./rclone/rclone.conf
-   # Escolha: n (new remote) -> nome: gdrive -> storage: drive -> siga a autorizacao Google
+   # Escolha: n (new remote) -> nome: gdrive -> storage: drive -> siga a autorização Google
    ```
 2. Defina no `.env`:
    ```env
    BACKUP_RCLONE_REMOTE=gdrive:laika-backups
    BACKUP_RETENTION_DAYS=30
    BACKUP_INTERVAL_HOURS=24
+   BACKUP_SUBPROCESS_TIMEOUT=600
    ```
-3. No `docker-compose.yml` (ou stack do Docker Swarm), descomente o volume `./rclone:/root/.config/rclone:ro` no servico `backup` (e opcionalmente no `laika`) e reinicie o stack. A pasta `rclone/` ja esta no `.gitignore` para nunca expor credenciais.
+3. No `docker-compose.yml` (ou stack do Docker Swarm), descomente o volume `./rclone:/home/laika/.config/rclone:ro` no serviço `backup` (e opcionalmente no `laika`) e reinicie o stack. A pasta `rclone/` já está no `.gitignore` para nunca expor credenciais.
 
-### Restauracao de um backup PostgreSQL
+### Restauração de um backup PostgreSQL
 
 ```bash
 tar -xzf laika_backup_YYYYMMDD_HHMMSS.tar.gz -C /tmp/restore

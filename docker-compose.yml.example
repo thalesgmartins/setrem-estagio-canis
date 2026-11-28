@@ -1,6 +1,6 @@
 services:
   laika:
-    image: ghcr.io/thalesgmartins/laika:latest
+    image: ghcr.io/thalesgmartins/setrem-estagio-canis:latest
     container_name: laika-app
     ports:
       - "8000:8000"
@@ -9,14 +9,14 @@ services:
       - laika_uploads:/tmp/uploads/laika
       - laika_backups:/backups
       # Descomente abaixo se desejar envio ao Google Drive tambem pelo botao admin:
-      # - ./rclone:/root/.config/rclone:ro
+      # - ./rclone:/home/laika/.config/rclone:ro
     depends_on:
       postgres:
         condition: service_healthy
     restart: unless-stopped
 
   backup:
-    image: ghcr.io/thalesgmartins/laika:latest
+    image: ghcr.io/thalesgmartins/setrem-estagio-canis:latest
     container_name: laika-backup
     env_file: ".env"
     environment:
@@ -26,14 +26,14 @@ services:
       - laika_uploads:/tmp/uploads/laika:ro
       - laika_backups:/backups
       # Monte a pasta com rclone.conf para enviar os backups ao Google Drive:
-      # - ./rclone:/root/.config/rclone:ro
+      # - ./rclone:/home/laika/.config/rclone:ro
     depends_on:
       postgres:
         condition: service_healthy
     restart: unless-stopped
 
   postgres:
-    image: postgres:16-alpine
+    image: postgres:17-alpine
     container_name: laika-postgres
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-postgres}
