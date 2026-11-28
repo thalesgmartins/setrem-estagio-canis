@@ -1,13 +1,14 @@
 """Automated backup engine for Laika database and uploaded media.
 
-Supports atomic SQLite snapshots, PostgreSQL dumps via ``pg_dump``, bundling of
-uploaded media files into timestamped ``.tar.gz`` archives, local retention
-pruning, and optional off-site synchronization to Google Drive via ``rclone``.
+Supports atomic SQLite snapshots, PostgreSQL dumps via ``pg_dump``, atomic
+creation of timestamped ``.tar.gz`` archives with POSIX concurrency locking,
+local retention pruning, and optional off-site sync to Google Drive via ``rclone``.
 """
 
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import logging
 import os
@@ -18,6 +19,9 @@ import subprocess
 import tarfile
 import tempfile
 import threading
+import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -27,11 +31,13 @@ from urllib.parse import unquote, urlparse
 import orjson
 
 from setrem_estagio_canis.core.config import (
+    APP_VERSION,
     BACKUP_DIR,
     BACKUP_INTERVAL_HOURS,
     BACKUP_RCLONE_CONFIG,
     BACKUP_RCLONE_REMOTE,
     BACKUP_RETENTION_DAYS,
+    BACKUP_SUBPROCESS_TIMEOUT,
     DATABASE_URL,
     UPLOAD_DIR,
 )
@@ -40,7 +46,6 @@ logger = logging.getLogger(__name__)
 
 _BACKUP_PREFIX = "laika_backup_"
 _BACKUP_SUFFIX = ".tar.gz"
-_APP_VERSION = "0.3.0"
 
 
 class BackupError(RuntimeError):
@@ -57,6 +62,7 @@ class BackupConfig:
     retention_days: int = 30
     rclone_remote: str = ""
     rclone_config: str = ""
+    subprocess_timeout: int = BACKUP_SUBPROCESS_TIMEOUT
 
     @classmethod
     def from_env(cls) -> BackupConfig:
@@ -72,6 +78,7 @@ class BackupConfig:
             retention_days=max(1, BACKUP_RETENTION_DAYS),
             rclone_remote=BACKUP_RCLONE_REMOTE,
             rclone_config=BACKUP_RCLONE_CONFIG,
+            subprocess_timeout=max(30, BACKUP_SUBPROCESS_TIMEOUT),
         )
 
 
@@ -102,6 +109,31 @@ class BackupEntry:
         if self.size_bytes >= 1024 * 1024:
             return f"{self.size_bytes / (1024 * 1024):.2f} MB"
         return f"{max(1, round(self.size_bytes / 1024))} KB"
+
+
+@contextmanager
+def _backup_lock(backup_dir: Path) -> Iterator[None]:
+    """Acquire an exclusive non-blocking POSIX lock to prevent concurrent backups.
+
+    Args:
+        backup_dir: Directory where the lockfile is placed.
+
+    Raises:
+        BackupError: If another backup process is already holding the lock.
+    """
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = backup_dir / ".backup.lock"
+    with lock_path.open("a+", encoding="utf-8") as lock_file:
+        try:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise BackupError(
+                "Já existe um backup em andamento. Aguarde a conclusão."
+            ) from exc
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
 def _summarize_stderr(stderr: str | None, max_chars: int = 240) -> str:
@@ -148,7 +180,7 @@ def _resolve_sqlite_path(database_url: str) -> Path:
     """
     raw = database_url.split(":///", maxsplit=1)
     if len(raw) != 2 or not raw[1] or ":memory:" in raw[1]:
-        raise BackupError("Nao e possivel realizar backup de banco SQLite em memoria.")
+        raise BackupError("Não é possível realizar backup de banco SQLite em memória.")
     return Path(unquote(raw[1])).expanduser().resolve()
 
 
@@ -167,7 +199,7 @@ def dump_sqlite(database_url: str, dest_path: Path) -> Path:
     """
     source_path = _resolve_sqlite_path(database_url)
     if not source_path.exists():
-        raise BackupError(f"Arquivo SQLite de origem nao encontrado: {source_path}")
+        raise BackupError(f"Arquivo SQLite de origem não encontrado: {source_path}")
 
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -199,7 +231,7 @@ def _parse_postgres_params(database_url: str) -> tuple[list[str], dict[str, str]
     parsed = urlparse(normalized)
     db_name = parsed.path.lstrip("/")
     if not parsed.hostname or not db_name:
-        raise BackupError("DATABASE_URL PostgreSQL invalida para pg_dump.")
+        raise BackupError("DATABASE_URL PostgreSQL inválida para pg_dump.")
 
     args = [
         "pg_dump",
@@ -222,21 +254,26 @@ def _parse_postgres_params(database_url: str) -> tuple[list[str], dict[str, str]
     return args, env
 
 
-def dump_postgres(database_url: str, dest_path: Path) -> Path:
+def dump_postgres(
+    database_url: str,
+    dest_path: Path,
+    timeout: int = BACKUP_SUBPROCESS_TIMEOUT,
+) -> Path:
     """Create a custom-format PostgreSQL dump using ``pg_dump``.
 
     Args:
         database_url: SQLAlchemy PostgreSQL connection URL.
         dest_path: Target path for the ``.dump`` file.
+        timeout: Maximum execution time in seconds before aborting ``pg_dump``.
 
     Returns:
         Path to the created PostgreSQL dump file.
 
     Raises:
-        BackupError: If ``pg_dump`` is unavailable or exits with a non-zero status.
+        BackupError: If ``pg_dump`` is unavailable, times out, or exits non-zero.
     """
     if shutil.which("pg_dump") is None:
-        raise BackupError("Binario pg_dump nao encontrado no ambiente.")
+        raise BackupError("Binário pg_dump não encontrado no ambiente.")
 
     args, env = _parse_postgres_params(database_url)
     dest_path.parent.mkdir(parents=True, exist_ok=True)
@@ -249,19 +286,25 @@ def dump_postgres(database_url: str, dest_path: Path) -> Path:
             capture_output=True,
             text=True,
             check=False,
+            timeout=timeout,
         )
+    except subprocess.TimeoutExpired as exc:
+        logger.error("Timeout de %ds ao executar pg_dump.", timeout)
+        raise BackupError(
+            f"pg_dump excedeu o tempo limite de {timeout} segundos."
+        ) from exc
     except OSError as exc:
         logger.error("Erro ao invocar pg_dump: %s", exc)
-        raise BackupError("Nao foi possivel executar o comando pg_dump.") from exc
+        raise BackupError("Não foi possível executar o comando pg_dump.") from exc
 
     if result.returncode != 0:
         summary = _summarize_stderr(result.stderr)
         logger.error(
-            "pg_dump retornou erro (codigo %d): %s",
+            "pg_dump retornou erro (código %d): %s",
             result.returncode,
             summary or "sem detalhes no stderr",
         )
-        msg = f"pg_dump falhou com codigo {result.returncode}."
+        msg = f"pg_dump falhou com código {result.returncode}."
         if summary:
             msg = f"{msg} ({summary})"
         raise BackupError(msg)
@@ -287,6 +330,7 @@ def sync_to_rclone(
     rclone_remote: str,
     retention_days: int,
     rclone_config: str = "",
+    timeout: int = BACKUP_SUBPROCESS_TIMEOUT,
 ) -> bool:
     """Upload a backup archive to a configured rclone remote and prune old copies.
 
@@ -295,6 +339,7 @@ def sync_to_rclone(
         rclone_remote: Destination rclone remote path (e.g. ``gdrive:laika-backups``).
         retention_days: Maximum age in days to retain backups on the remote.
         rclone_config: Optional explicit path to ``rclone.conf``.
+        timeout: Maximum execution time in seconds per rclone command.
 
     Returns:
         True if the archive was uploaded successfully, False otherwise.
@@ -304,7 +349,7 @@ def sync_to_rclone(
         return False
 
     if shutil.which("rclone") is None:
-        logger.error("rclone nao encontrado; backup mantido apenas localmente.")
+        logger.error("rclone não encontrado; backup mantido apenas localmente.")
         return False
 
     base_cmd = ["rclone"]
@@ -318,7 +363,11 @@ def sync_to_rclone(
             capture_output=True,
             text=True,
             check=False,
+            timeout=timeout,
         )
+    except subprocess.TimeoutExpired:
+        logger.error("Timeout de %ds ao enviar backup via rclone copy.", timeout)
+        return False
     except OSError as exc:
         logger.error("Erro ao executar rclone copy: %s", exc)
         return False
@@ -326,7 +375,7 @@ def sync_to_rclone(
     if copy_res.returncode != 0:
         summary = _summarize_stderr(copy_res.stderr)
         logger.error(
-            "Falha ao enviar backup via rclone (codigo %d): %s",
+            "Falha ao enviar backup via rclone (código %d): %s",
             copy_res.returncode,
             summary or "sem detalhes no stderr",
         )
@@ -347,12 +396,15 @@ def sync_to_rclone(
             capture_output=True,
             text=True,
             check=False,
+            timeout=timeout,
         )
         if prune_res.returncode != 0:
             logger.error(
-                "Aviso: rclone delete falhou ao limpar backups antigos (codigo %d).",
+                "Aviso: rclone delete falhou ao limpar backups antigos (código %d).",
                 prune_res.returncode,
             )
+    except subprocess.TimeoutExpired:
+        logger.error("Timeout de %ds na limpeza remota via rclone delete.", timeout)
     except OSError as exc:
         logger.error("Erro ao executar limpeza remota via rclone: %s", exc)
 
@@ -458,68 +510,108 @@ def resolve_local_backup_path(
     return candidate
 
 
-def run_backup(config: BackupConfig | None = None) -> BackupResult:
+def _write_archive_atomic(
+    archive_path: Path,
+    manifest_path: Path,
+    db_dump_path: Path,
+    upload_dir: Path,
+    upload_files: list[Path],
+) -> None:
+    """Create a ``.tar.gz`` archive via temp file + atomic rename."""
+    tmp_archive = (
+        archive_path.parent / f".{archive_path.name}.{uuid.uuid4().hex[:6]}.tmp"
+    )
+    try:
+        with tarfile.open(tmp_archive, mode="w:gz") as tar:
+            tar.add(manifest_path, arcname="manifest.json")
+            tar.add(db_dump_path, arcname=db_dump_path.name)
+            for file_path in upload_files:
+                rel = file_path.relative_to(upload_dir)
+                tar.add(file_path, arcname=str(Path("uploads") / rel))
+        tmp_archive.replace(archive_path)
+    except (OSError, tarfile.TarError) as exc:
+        tmp_archive.unlink(missing_ok=True)
+        logger.error("Falha ao empacotar arquivo de backup: %s", exc)
+        raise BackupError("Falha ao criar arquivo compactado de backup.") from exc
+
+
+def run_backup(
+    config: BackupConfig | None = None,
+    sync_remote: bool = True,
+) -> BackupResult:
     """Execute a complete backup of the Laika database and uploaded media.
 
     Args:
         config: Optional BackupConfig; defaults to environment configuration.
+        sync_remote: When True, upload to rclone remote if configured.
 
     Returns:
         BackupResult describing the created archive and remote sync status.
 
     Raises:
-        BackupError: If database dump or archive creation fails.
+        BackupError: If lock is busy, database dump fails, or archive creation fails.
     """
     cfg = config or BackupConfig.from_env()
     now_utc = datetime.now(timezone.utc)
     timestamp = now_utc.strftime("%Y%m%d_%H%M%S")
-    cfg.backup_dir.mkdir(parents=True, exist_ok=True)
     archive_path = cfg.backup_dir / f"{_BACKUP_PREFIX}{timestamp}{_BACKUP_SUFFIX}"
 
     is_sqlite = cfg.database_url.startswith("sqlite")
     db_engine = "sqlite" if is_sqlite else "postgresql"
     db_filename = "database.sqlite" if is_sqlite else "database.dump"
 
-    with tempfile.TemporaryDirectory(prefix="laika_bk_") as tmp_dir_str:
-        tmp_dir = Path(tmp_dir_str)
-        db_dump_path = tmp_dir / db_filename
+    with _backup_lock(cfg.backup_dir):
+        if archive_path.exists():
+            suffix = uuid.uuid4().hex[:4]
+            archive_path = (
+                cfg.backup_dir / f"{_BACKUP_PREFIX}{timestamp}_{suffix}{_BACKUP_SUFFIX}"
+            )
 
-        if is_sqlite:
-            dump_sqlite(cfg.database_url, db_dump_path)
-        else:
-            dump_postgres(cfg.database_url, db_dump_path)
+        with tempfile.TemporaryDirectory(prefix="laika_bk_") as tmp_dir_str:
+            tmp_dir = Path(tmp_dir_str)
+            db_dump_path = tmp_dir / db_filename
 
-        upload_files = _collect_upload_files(cfg.upload_dir)
-        manifest = {
-            "application": "Laika",
-            "version": _APP_VERSION,
-            "created_at_utc": now_utc.isoformat(),
-            "db_engine": db_engine,
-            "db_file": db_filename,
-            "db_sha256": _sha256_file(db_dump_path),
-            "uploads_count": len(upload_files),
-        }
-        manifest_path = tmp_dir / "manifest.json"
-        manifest_path.write_bytes(orjson.dumps(manifest, option=orjson.OPT_INDENT_2))
+            if is_sqlite:
+                dump_sqlite(cfg.database_url, db_dump_path)
+            else:
+                dump_postgres(
+                    cfg.database_url,
+                    db_dump_path,
+                    timeout=cfg.subprocess_timeout,
+                )
 
-        try:
-            with tarfile.open(archive_path, mode="w:gz") as tar:
-                tar.add(manifest_path, arcname="manifest.json")
-                tar.add(db_dump_path, arcname=db_filename)
-                for file_path in upload_files:
-                    rel = file_path.relative_to(cfg.upload_dir)
-                    tar.add(file_path, arcname=str(Path("uploads") / rel))
-        except (OSError, tarfile.TarError) as exc:
-            logger.error("Falha ao empacotar arquivo de backup: %s", exc)
-            raise BackupError("Falha ao criar arquivo compactado de backup.") from exc
+            upload_files = _collect_upload_files(cfg.upload_dir)
+            manifest = {
+                "application": "Laika",
+                "version": APP_VERSION,
+                "created_at_utc": now_utc.isoformat(),
+                "db_engine": db_engine,
+                "db_file": db_filename,
+                "db_sha256": _sha256_file(db_dump_path),
+                "uploads_count": len(upload_files),
+            }
+            manifest_path = tmp_dir / "manifest.json"
+            manifest_path.write_bytes(
+                orjson.dumps(manifest, option=orjson.OPT_INDENT_2)
+            )
+            _write_archive_atomic(
+                archive_path=archive_path,
+                manifest_path=manifest_path,
+                db_dump_path=db_dump_path,
+                upload_dir=cfg.upload_dir,
+                upload_files=upload_files,
+            )
 
-    uploaded = sync_to_rclone(
-        archive_path=archive_path,
-        rclone_remote=cfg.rclone_remote,
-        retention_days=cfg.retention_days,
-        rclone_config=cfg.rclone_config,
-    )
-    pruned = prune_old_backups(cfg.backup_dir, cfg.retention_days)
+        uploaded = False
+        if sync_remote:
+            uploaded = sync_to_rclone(
+                archive_path=archive_path,
+                rclone_remote=cfg.rclone_remote,
+                retention_days=cfg.retention_days,
+                rclone_config=cfg.rclone_config,
+                timeout=cfg.subprocess_timeout,
+            )
+        pruned = prune_old_backups(cfg.backup_dir, cfg.retention_days)
 
     return BackupResult(
         archive_path=archive_path,
@@ -552,7 +644,7 @@ def run_daemon(
 
     wait_seconds = max(60, interval_hours * 3600)
     logger.info(
-        "Servico de backup Laika iniciado (intervalo: %d h).",
+        "Serviço de backup Laika iniciado (intervalo: %d h).",
         max(1, interval_hours),
     )
 
@@ -560,13 +652,13 @@ def run_daemon(
         try:
             res = run_backup(config)
             logger.info(
-                "Backup concluido: %s (%d bytes, nuvem=%s).",
+                "Backup concluído: %s (%d bytes, nuvem=%s).",
                 res.archive_path.name,
                 res.size_bytes,
                 res.uploaded_to_remote,
             )
         except BackupError as exc:
-            logger.error("Execucao agendada de backup falhou: %s", exc)
+            logger.error("Execução agendada de backup falhou: %s", exc)
         stop_event.wait(wait_seconds)
 
 
@@ -591,7 +683,7 @@ def main() -> None:
     else:
         res = run_backup()
         logger.info(
-            "Backup concluido: %s (%d bytes, nuvem=%s).",
+            "Backup concluído: %s (%d bytes, nuvem=%s).",
             res.archive_path.name,
             res.size_bytes,
             res.uploaded_to_remote,

@@ -6,6 +6,7 @@
 (function () {
     const VIEWPORT_SIZE = 320;
     let activeState = null;
+    let lastPreviewUrl = null;
 
     function createModal() {
         let overlay = document.getElementById("laika-cropper-overlay");
@@ -213,7 +214,9 @@
             const previewImg = document.getElementById(s.input.dataset.cropPreview);
             const initials = document.getElementById("iniciais-avatar");
             if (previewImg) {
-                previewImg.src = URL.createObjectURL(s.results[0]);
+                if (lastPreviewUrl) URL.revokeObjectURL(lastPreviewUrl);
+                lastPreviewUrl = URL.createObjectURL(s.results[0]);
+                previewImg.src = lastPreviewUrl;
                 previewImg.classList.remove("hidden");
             }
             if (initials) initials.classList.add("hidden");
@@ -320,6 +323,18 @@
             if (e.target === overlay) closeCropper(true);
         });
     }
+
+    document.addEventListener(
+        "keydown",
+        function (event) {
+            if (event.key === "Escape" && activeState) {
+                event.preventDefault();
+                event.stopImmediatePropagation();
+                closeCropper(true);
+            }
+        },
+        true
+    );
 
     document.addEventListener("change", function (event) {
         const input = event.target;
