@@ -45,7 +45,7 @@
                         </span>
                     </td>
                     <td class="px-4 py-3.5 whitespace-nowrap">
-                        {% if item.status == 'Estoque Critico' %}
+                        {% if item.status in ['Estoque Crítico', 'Estoque Critico'] %}
                         <span class="inline-flex items-center px-2.5 py-0.5 rounded-md text-[11px] font-semibold bg-red-500/15 text-red-400 border border-red-500/25">
                             Estoque Baixo
                         </span>
@@ -55,7 +55,7 @@
                         </span>
                         {% endif %}
                     </td>
-                    <td class="px-5 py-3.5 text-right whitespace-nowrap">
+                    <td class="px-5 py-3.5 text-right whitespace-nowrap space-x-1.5">
                         <button
                             type="button"
                             hx-get="/modais/movimentacao-estoque?item_id={{ item.id }}"
@@ -64,6 +64,15 @@
                             class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-elevated hover:bg-subtle border border-subtle text-xs font-medium text-ink-primary transition-colors">
                             <i class="mdi mdi-swap-vertical text-sm text-patas-green"></i>
                             <span>Movimentar</span>
+                        </button>
+                        <button
+                            type="button"
+                            hx-get="/modais/editar-item-estoque/{{ item.id }}"
+                            hx-target="#modal-container"
+                            hx-swap="innerHTML"
+                            title="Editar item"
+                            class="inline-flex items-center p-1.5 rounded-lg bg-elevated hover:bg-subtle border border-subtle text-ink-secondary hover:text-ink-primary transition-colors">
+                            <i class="mdi mdi-pencil-outline text-sm"></i>
                         </button>
                     </td>
                 </tr>

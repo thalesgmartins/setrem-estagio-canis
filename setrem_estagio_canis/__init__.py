@@ -1,1 +1,1 @@
-"""Canis management system package."""
+"""Laika operational management system package."""

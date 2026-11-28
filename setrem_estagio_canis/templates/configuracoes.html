@@ -179,21 +179,4 @@
     {% endif %}
 
 </div>
-
-<script>
-    function previewAvatar(input) {
-        if (!input.files || !input.files[0]) return;
-        const reader = new FileReader();
-        reader.onload = function (e) {
-            const img = document.getElementById('preview-avatar');
-            const initials = document.getElementById('iniciais-avatar');
-            if (img) {
-                img.src = e.target.result;
-                img.classList.remove('hidden');
-            }
-            if (initials) initials.classList.add('hidden');
-        };
-        reader.readAsDataURL(input.files[0]);
-    }
-</script>
 {% endblock %}

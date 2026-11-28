@@ -41,12 +41,18 @@
         <span>{{ msg_ok }}</span>
     </div>
     {% endif %}
+    {% if msg_erro %}
+    <div class="p-3.5 rounded-xl bg-red-500/10 border border-red-500/25 text-xs text-red-400 font-medium flex items-center gap-2">
+        <i class="mdi mdi-alert-circle-outline text-base"></i>
+        <span>{{ msg_erro }}</span>
+    </div>
+    {% endif %}
 
     <!-- Main Editable Animal Form -->
     <form action="/animais/{{ animal.id }}/editar" method="post" class="bg-surface border border-subtle rounded-2xl p-6 space-y-5 text-xs">
         <div class="flex items-center justify-between pb-3 border-b border-subtle">
             <h2 class="text-sm font-semibold text-ink-primary">Dados do Animal e Localização</h2>
-            <span class="text-[11px] text-ink-muted">Entrada: {{ animal.intake_date }}</span>
+            <span class="text-[11px] text-ink-muted">Entrada: {{ animal.intake_date_br }}</span>
         </div>
 
         <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
@@ -103,19 +109,15 @@
             </div>
 
             <div class="space-y-1.5 sm:col-span-2">
-                <label class="block font-medium text-ink-secondary">Localização / Lar Temporário</label>
-                <input
-                    type="text"
-                    name="location"
-                    list="location-suggestions"
-                    value="{{ animal.location }}"
-                    placeholder="{% if location_options %}Selecione um lar cadastrado ou digite o local{% else %}Cadastre lares temporários na aba Lares ou digite o local{% endif %}"
+                <label class="block font-medium text-ink-secondary">Lar Temporário vinculado</label>
+                <select
+                    name="temporary_home_id"
                     class="w-full px-3.5 py-2.5 bg-elevated border border-subtle rounded-xl text-sm text-ink-primary focus:outline-none focus:border-patas-blue">
-                <datalist id="location-suggestions">
-                    {% for loc in location_options %}
-                    <option value="{{ loc }}"></option>
+                    <option value="">Sem lar temporário vinculado</option>
+                    {% for home in foster_homes %}
+                    <option value="{{ home.id }}" {% if animal.temporary_home_id == home.id %}selected{% endif %}>{{ home.display_label }}</option>
                     {% endfor %}
-                </datalist>
+                </select>
             </div>
         </div>
 
@@ -241,7 +243,7 @@
                     <p class="text-xs text-ink-secondary">{{ ev.notes }}</p>
                     <p class="text-[11px] text-ink-muted">{{ ev.veterinarian }}</p>
                 </div>
-                <span class="font-mono text-xs text-ink-muted tabular shrink-0">{{ ev.date }}</span>
+                <span class="font-mono text-xs text-ink-muted tabular shrink-0">{{ ev.date_br }}</span>
             </div>
             {% endfor %}
         </div>

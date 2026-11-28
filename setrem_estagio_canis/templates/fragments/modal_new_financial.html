@@ -18,7 +18,7 @@
                     <label class="block font-medium text-ink-secondary">Tipo</label>
                     <select name="tx_type" class="w-full px-3.5 py-2.5 bg-elevated border border-subtle rounded-xl text-ink-primary focus:outline-none focus:border-patas-blue">
                         <option value="Entrada">Entrada (Doação / Receita)</option>
-                        <option value="Saida">Saída (Despesa / Clínica)</option>
+                        <option value="Saída">Saída (Despesa / Clínica)</option>
                     </select>
                 </div>
                 <div class="space-y-1.5">
@@ -55,10 +55,10 @@
                 </div>
                 <div class="space-y-1.5">
                     <label class="block font-medium text-ink-secondary">Animal vinculado (opcional)</label>
-                    <select name="related_animal" class="w-full px-3.5 py-2.5 bg-elevated border border-subtle rounded-xl text-ink-primary focus:outline-none focus:border-patas-blue">
+                    <select name="animal_id" class="w-full px-3.5 py-2.5 bg-elevated border border-subtle rounded-xl text-ink-primary focus:outline-none focus:border-patas-blue">
                         <option value="">Geral da ONG</option>
                         {% for animal in animals %}
-                        <option value="{{ animal.name }}">{{ animal.name }}</option>
+                        <option value="{{ animal.id }}">{{ animal.name }}</option>
                         {% endfor %}
                     </select>
                 </div>

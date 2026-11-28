@@ -1,1 +1,1 @@
-"""API and web routers for the Canis application."""
+"""API and web routers for the Laika application."""

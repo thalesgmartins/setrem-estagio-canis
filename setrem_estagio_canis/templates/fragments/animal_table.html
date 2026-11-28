@@ -40,7 +40,7 @@
                         <span class="block text-xs text-ink-secondary mt-0.5">{{ animal.breed }} · {{ animal.size }}</span>
                     </td>
                     <td class="px-4 py-3.5 text-xs text-ink-secondary max-w-[260px]">
-                        <span class="block truncate" title="{{ animal.location }}">{{ animal.location or 'Não informada' }}</span>
+                        <span class="block truncate" title="{{ animal.display_location }}">{{ animal.display_location }}</span>
                     </td>
                     <td class="px-4 py-3.5 whitespace-nowrap">
                         {% if animal.neutered %}

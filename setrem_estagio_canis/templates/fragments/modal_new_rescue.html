@@ -51,13 +51,13 @@
                     </select>
                 </div>
                 <div class="space-y-1.5">
-                    <label class="block font-medium text-ink-secondary">Localização / Lar Temporário</label>
-                    <input type="text" name="location" list="modal-loc-options" required placeholder="{% if location_options %}Selecione um lar cadastrado ou digite{% else %}Digite o local ou cadastre um lar em Lares{% endif %}" class="w-full px-3.5 py-2.5 bg-elevated border border-subtle rounded-xl text-ink-primary placeholder-ink-muted focus:outline-none focus:border-patas-blue">
-                    <datalist id="modal-loc-options">
-                        {% for loc in location_options %}
-                        <option value="{{ loc }}"></option>
+                    <label class="block font-medium text-ink-secondary">Lar Temporário</label>
+                    <select name="temporary_home_id" class="w-full px-3.5 py-2.5 bg-elevated border border-subtle rounded-xl text-ink-primary focus:outline-none focus:border-patas-blue">
+                        <option value="">Sem lar temporário vinculado</option>
+                        {% for home in foster_homes %}
+                        <option value="{{ home.id }}">{{ home.display_label }}</option>
                         {% endfor %}
-                    </datalist>
+                    </select>
                 </div>
             </div>
 
